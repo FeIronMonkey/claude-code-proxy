@@ -13,6 +13,8 @@ requests/*
 requests.db
 *.log
 proxy.log
+logs/
+.run/
 
 # Build artifacts
 bin/
