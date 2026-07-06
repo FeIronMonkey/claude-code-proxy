@@ -28,6 +28,34 @@ func NewConversationService() ConversationService {
 	}
 }
 
+// ValidateSessionID rejects path components in session IDs.
+func ValidateSessionID(sessionID string) error {
+	if sessionID == "" ||
+		strings.Contains(sessionID, "/") ||
+		strings.Contains(sessionID, "\\") ||
+		strings.Contains(sessionID, "..") {
+		return fmt.Errorf("invalid session id")
+	}
+	return nil
+}
+
+// ValidateProjectPath rejects traversal sequences in project paths.
+func ValidateProjectPath(projectPath string) (string, error) {
+	if projectPath == "" {
+		return "", fmt.Errorf("empty project path")
+	}
+	if strings.Contains(projectPath, "..") {
+		return "", fmt.Errorf("invalid project path")
+	}
+
+	clean := filepath.Clean(projectPath)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid project path")
+	}
+
+	return clean, nil
+}
+
 // ConversationMessage represents a single message in a Claude conversation
 type ConversationMessage struct {
 	ParentUUID  *string         `json:"parentUuid"`

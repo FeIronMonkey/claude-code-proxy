@@ -19,33 +19,32 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/seifghazi/claude-code-monitor/internal/model"
+	"github.com/seifghazi/claude-code-monitor/internal/provider"
 	"github.com/seifghazi/claude-code-monitor/internal/service"
 )
 
 type Handler struct {
-	anthropicService    service.AnthropicService
+	upstreamProvider    provider.Provider
 	storageService      service.StorageService
 	conversationService service.ConversationService
-	modelRouter         *service.ModelRouter
+	upstreamURL         string
 	logger              *log.Logger
 }
 
-func New(anthropicService service.AnthropicService, storageService service.StorageService, logger *log.Logger, modelRouter *service.ModelRouter) *Handler {
+func New(upstream provider.Provider, storageService service.StorageService, logger *log.Logger, upstreamURL string) *Handler {
 	conversationService := service.NewConversationService()
 
 	return &Handler{
-		anthropicService:    anthropicService,
+		upstreamProvider:    upstream,
 		storageService:      storageService,
 		conversationService: conversationService,
-		modelRouter:         modelRouter,
+		upstreamURL:         upstreamURL,
 		logger:              logger,
 	}
 }
 
 func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
-	// This endpoint is for compatibility but we're an Anthropic proxy
-	// Return a helpful error message
-	writeErrorResponse(w, "This is an Anthropic proxy. Please use the /v1/messages endpoint instead of /v1/chat/completions", http.StatusBadRequest)
+	h.Passthrough(w, r)
 }
 
 func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
@@ -67,15 +66,6 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 	requestID := generateRequestID()
 	startTime := time.Now()
 
-	// Use model router to determine provider and route the request
-	decision, err := h.modelRouter.DetermineRoute(&req)
-	if err != nil {
-		log.Printf("❌ Error routing request: %v", err)
-		writeErrorResponse(w, "Failed to route request", http.StatusInternalServerError)
-		return
-	}
-
-	// Create request log with routing information
 	requestLog := &model.RequestLog{
 		RequestID:     requestID,
 		Timestamp:     time.Now().Format(time.RFC3339),
@@ -83,9 +73,9 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		Endpoint:      r.URL.Path,
 		Headers:       SanitizeHeaders(r.Header),
 		Body:          req,
-		Model:         decision.OriginalModel,
-		OriginalModel: decision.OriginalModel,
-		RoutedModel:   decision.TargetModel,
+		Model:         req.Model,
+		OriginalModel: req.Model,
+		RoutedModel:   req.Model,
 		UserAgent:     r.Header.Get("User-Agent"),
 		ContentType:   r.Header.Get("Content-Type"),
 	}
@@ -94,28 +84,9 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		log.Printf("❌ Error saving request: %v", err)
 	}
 
-	// If the model was changed by routing, update the request body
-	if decision.TargetModel != decision.OriginalModel {
-		req.Model = decision.TargetModel
-
-		// Re-marshal the request with the updated model
-		updatedBodyBytes, err := json.Marshal(req)
-		if err != nil {
-			log.Printf("❌ Error marshaling updated request: %v", err)
-			writeErrorResponse(w, "Failed to process request", http.StatusInternalServerError)
-			return
-		}
-
-		// Update the request body
-		r.Body = io.NopCloser(bytes.NewReader(updatedBodyBytes))
-		r.ContentLength = int64(len(updatedBodyBytes))
-		r.Header.Set("Content-Length", fmt.Sprintf("%d", len(updatedBodyBytes)))
-	}
-
-	// Forward the request to the selected provider
-	resp, err := decision.Provider.ForwardRequest(r.Context(), r)
+	resp, err := h.upstreamProvider.ForwardRequest(r.Context(), r)
 	if err != nil {
-		log.Printf("❌ Error forwarding to %s API: %v", decision.Provider.Name(), err)
+		log.Printf("❌ Error forwarding to LiteLLM: %v", err)
 		writeErrorResponse(w, "Failed to forward request", http.StatusInternalServerError)
 		return
 	}
@@ -129,22 +100,35 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 	h.handleNonStreamingResponse(w, resp, requestLog, startTime)
 }
 
-func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
-	// This proxy uses pattern-based routing and supports any model dynamically.
-	// Returning an empty list since the actual supported models depend on the
-	// upstream providers (Anthropic, OpenAI) and their current offerings.
-	response := &model.ModelsResponse{
-		Object: "list",
-		Data:   []model.ModelInfo{},
+func (h *Handler) Passthrough(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.upstreamProvider.ForwardRequest(r.Context(), r)
+	if err != nil {
+		log.Printf("❌ Error forwarding passthrough to LiteLLM: %v", err)
+		writeErrorResponse(w, "Failed to forward request", http.StatusInternalServerError)
+		return
 	}
+	defer resp.Body.Close()
 
-	writeJSONResponse(w, response)
+	for key, values := range resp.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("❌ Error copying passthrough response: %v", err)
+	}
+}
+
+func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
+	h.Passthrough(w, r)
 }
 
 func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 	response := &model.HealthResponse{
 		Status:    "healthy",
 		Timestamp: time.Now(),
+		Upstream:  h.upstreamURL,
 	}
 
 	writeJSONResponse(w, response)
@@ -664,6 +648,16 @@ func (h *Handler) GetConversationByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	projectPath, err := service.ValidateProjectPath(projectPath)
+	if err != nil {
+		http.Error(w, "Invalid project path", http.StatusBadRequest)
+		return
+	}
+	if err := service.ValidateSessionID(sessionID); err != nil {
+		http.Error(w, "Invalid session ID", http.StatusBadRequest)
+		return
+	}
+
 	conversation, err := h.conversationService.GetConversation(projectPath, sessionID)
 	if err != nil {
 		log.Printf("❌ Error getting conversation: %v", err)
@@ -678,6 +672,12 @@ func (h *Handler) GetConversationsByProject(w http.ResponseWriter, r *http.Reque
 	projectPath := r.URL.Query().Get("project")
 	if projectPath == "" {
 		http.Error(w, "Project path is required", http.StatusBadRequest)
+		return
+	}
+
+	projectPath, err := service.ValidateProjectPath(projectPath)
+	if err != nil {
+		http.Error(w, "Invalid project path", http.StatusBadRequest)
 		return
 	}
 

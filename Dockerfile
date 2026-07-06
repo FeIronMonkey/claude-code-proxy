@@ -65,14 +65,14 @@ COPY docker-entrypoint.sh ./
 RUN chmod +x docker-entrypoint.sh
 
 # Environment variables with defaults
+ENV LISTEN_HOST=127.0.0.1
 ENV PORT=3001
 ENV WEB_PORT=5173
 ENV READ_TIMEOUT=600
 ENV WRITE_TIMEOUT=600
 ENV IDLE_TIMEOUT=600
-ENV ANTHROPIC_FORWARD_URL=https://api.anthropic.com
+ENV LITELLM_UPSTREAM_URL=https://litellm.example.com/
 ENV ANTHROPIC_VERSION=2023-06-01
-ENV ANTHROPIC_MAX_RETRIES=3
 ENV DB_PATH=/app/data/requests.db
 
 # Expose ports

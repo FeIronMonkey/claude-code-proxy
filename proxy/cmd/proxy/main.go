@@ -27,39 +27,31 @@ func main() {
 		logger.Fatalf("❌ Failed to load configuration: %v", err)
 	}
 
-	// Initialize providers
-	providers := make(map[string]provider.Provider)
-	providers["anthropic"] = provider.NewAnthropicProvider(&cfg.Providers.Anthropic)
-	providers["openai"] = provider.NewOpenAIProvider(&cfg.Providers.OpenAI)
+	upstream := provider.NewAnthropicProvider(&cfg.Providers.Anthropic)
 
-	// Initialize model router
-	modelRouter := service.NewModelRouter(cfg, providers, logger)
-
-	// Use legacy anthropic service for backward compatibility
-	anthropicService := service.NewAnthropicService(&cfg.Anthropic)
-
-	// Use SQLite storage
 	storageService, err := service.NewSQLiteStorageService(&cfg.Storage)
 	if err != nil {
 		logger.Fatalf("❌ Failed to initialize SQLite storage: %v", err)
 	}
 	logger.Println("🗿 SQLite database ready")
 
-	h := handler.New(anthropicService, storageService, logger, modelRouter)
+	h := handler.New(upstream, storageService, logger, cfg.Providers.Anthropic.BaseURL)
 
 	r := mux.NewRouter()
 
 	corsHandler := handlers.CORS(
-		handlers.AllowedOrigins([]string{"*"}),
+		handlers.AllowedOrigins([]string{
+			"http://127.0.0.1:5173",
+			"http://localhost:5173",
+		}),
 		handlers.AllowedMethods([]string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}),
-		handlers.AllowedHeaders([]string{"*"}),
+		handlers.AllowedHeaders([]string{"Content-Type", "Authorization", "x-api-key", "anthropic-version", "anthropic-beta"}),
 	)
 
 	r.Use(middleware.Logging)
 
-	r.HandleFunc("/v1/chat/completions", h.ChatCompletions).Methods("POST")
 	r.HandleFunc("/v1/messages", h.Messages).Methods("POST")
-	r.HandleFunc("/v1/models", h.Models).Methods("GET")
+	r.PathPrefix("/v1/").HandlerFunc(h.Passthrough)
 	r.HandleFunc("/health", h.Health).Methods("GET")
 
 	r.HandleFunc("/", h.UI).Methods("GET")
@@ -72,8 +64,9 @@ func main() {
 
 	r.NotFoundHandler = http.HandlerFunc(h.NotFound)
 
+	listenAddr := cfg.Server.Host + ":" + cfg.Server.Port
 	srv := &http.Server{
-		Addr:         ":" + cfg.Server.Port,
+		Addr:         listenAddr,
 		Handler:      corsHandler(r),
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
@@ -81,14 +74,15 @@ func main() {
 	}
 
 	go func() {
-		logger.Printf("🚀 Claude Code Monitor Server running on http://localhost:%s", cfg.Server.Port)
+		logger.Printf("🚀 Claude Code Monitor Server running on http://%s", listenAddr)
+		logger.Printf("📡 Upstream LiteLLM: %s", cfg.Providers.Anthropic.BaseURL)
 		logger.Printf("📡 API endpoints available at:")
-		logger.Printf("   - POST http://localhost:%s/v1/messages (Anthropic format)", cfg.Server.Port)
-		logger.Printf("   - GET  http://localhost:%s/v1/models", cfg.Server.Port)
-		logger.Printf("   - GET  http://localhost:%s/health", cfg.Server.Port)
+		logger.Printf("   - POST http://%s/v1/messages (Anthropic format)", listenAddr)
+		logger.Printf("   - ANY  http://%s/v1/* (passthrough to LiteLLM)", listenAddr)
+		logger.Printf("   - GET  http://%s/health", listenAddr)
 		logger.Printf("🎨 Web UI available at:")
-		logger.Printf("   - GET  http://localhost:%s/ (Request Visualizer)", cfg.Server.Port)
-		logger.Printf("   - GET  http://localhost:%s/api/requests (Request API)", cfg.Server.Port)
+		logger.Printf("   - GET  http://%s/ (Request Visualizer)", listenAddr)
+		logger.Printf("   - GET  http://%s/api/requests (Request API)", listenAddr)
 
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Fatalf("❌ Server failed to start: %v", err)

@@ -206,12 +206,9 @@ export function ToolResult({ content, toolId, isError = false }: ToolResultProps
               {truncatedContent}
             </pre>
           ) : (
-            <div 
-              className="text-sm text-gray-700 whitespace-pre-wrap break-words leading-relaxed"
-              dangerouslySetInnerHTML={{ 
-                __html: truncatedContent.replace(/\n/g, '<br>') 
-              }}
-            />
+            <div className="text-sm text-gray-700 whitespace-pre-wrap break-words leading-relaxed">
+              {truncatedContent}
+            </div>
           )}
           
           {/* Expand/collapse controls */}

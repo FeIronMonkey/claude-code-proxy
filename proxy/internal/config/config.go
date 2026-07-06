@@ -13,12 +13,12 @@ import (
 type Config struct {
 	Server    ServerConfig    `yaml:"server"`
 	Providers ProvidersConfig `yaml:"providers"`
-	Storage   StorageConfig   `yaml:"storage"`
-	Subagents SubagentsConfig `yaml:"subagents"`
+	Storage   StorageConfig `yaml:"storage"`
 	Anthropic AnthropicConfig
 }
 
 type ServerConfig struct {
+	Host     string         `yaml:"host"`
 	Port     string         `yaml:"port"`
 	Timeouts TimeoutsConfig `yaml:"timeouts"`
 	// Legacy fields
@@ -35,18 +35,12 @@ type TimeoutsConfig struct {
 
 type ProvidersConfig struct {
 	Anthropic AnthropicProviderConfig `yaml:"anthropic"`
-	OpenAI    OpenAIProviderConfig    `yaml:"openai"`
 }
 
 type AnthropicProviderConfig struct {
 	BaseURL    string `yaml:"base_url"`
 	Version    string `yaml:"version"`
 	MaxRetries int    `yaml:"max_retries"`
-}
-
-type OpenAIProviderConfig struct {
-	BaseURL string `yaml:"base_url"`
-	APIKey  string `yaml:"api_key"`
 }
 
 type AnthropicConfig struct {
@@ -58,11 +52,6 @@ type AnthropicConfig struct {
 type StorageConfig struct {
 	RequestsDir string `yaml:"requests_dir"`
 	DBPath      string `yaml:"db_path"`
-}
-
-type SubagentsConfig struct {
-	Enable   bool              `yaml:"enable"`
-	Mappings map[string]string `yaml:"mappings"`
 }
 
 func Load() (*Config, error) {
@@ -80,6 +69,7 @@ func Load() (*Config, error) {
 	// Start with default configuration
 	cfg := &Config{
 		Server: ServerConfig{
+			Host:         "127.0.0.1",
 			Port:         "3001",
 			ReadTimeout:  600 * time.Second,
 			WriteTimeout: 600 * time.Second,
@@ -87,21 +77,13 @@ func Load() (*Config, error) {
 		},
 		Providers: ProvidersConfig{
 			Anthropic: AnthropicProviderConfig{
-				BaseURL:    "https://api.anthropic.com",
+				BaseURL:    "https://litellm.example.com/",
 				Version:    "2023-06-01",
 				MaxRetries: 3,
-			},
-			OpenAI: OpenAIProviderConfig{
-				BaseURL: "https://api.openai.com",
-				APIKey:  "",
 			},
 		},
 		Storage: StorageConfig{
 			DBPath: "requests.db",
-		},
-		Subagents: SubagentsConfig{
-			Enable:   false,
-			Mappings: make(map[string]string),
 		},
 	}
 
@@ -123,6 +105,9 @@ func Load() (*Config, error) {
 	cfg.loadFromFile(configPath)
 
 	// Apply environment variable overrides AFTER loading from file
+	if envHost := os.Getenv("LISTEN_HOST"); envHost != "" {
+		cfg.Server.Host = envHost
+	}
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		cfg.Server.Port = envPort
 	}
@@ -136,8 +121,10 @@ func Load() (*Config, error) {
 		cfg.Server.IdleTimeout = getDuration("IDLE_TIMEOUT", cfg.Server.IdleTimeout)
 	}
 
-	// Override Anthropic settings
-	if envURL := os.Getenv("ANTHROPIC_FORWARD_URL"); envURL != "" {
+	// Override upstream LiteLLM URL (ANTHROPIC_FORWARD_URL kept for compatibility)
+	if envURL := os.Getenv("LITELLM_UPSTREAM_URL"); envURL != "" {
+		cfg.Providers.Anthropic.BaseURL = envURL
+	} else if envURL := os.Getenv("ANTHROPIC_FORWARD_URL"); envURL != "" {
 		cfg.Providers.Anthropic.BaseURL = envURL
 	}
 	if envVersion := os.Getenv("ANTHROPIC_VERSION"); envVersion != "" {
@@ -145,14 +132,6 @@ func Load() (*Config, error) {
 	}
 	if envRetries := os.Getenv("ANTHROPIC_MAX_RETRIES"); envRetries != "" {
 		cfg.Providers.Anthropic.MaxRetries = getInt("ANTHROPIC_MAX_RETRIES", cfg.Providers.Anthropic.MaxRetries)
-	}
-
-	// Override OpenAI settings
-	if envURL := os.Getenv("OPENAI_BASE_URL"); envURL != "" {
-		cfg.Providers.OpenAI.BaseURL = envURL
-	}
-	if envKey := os.Getenv("OPENAI_API_KEY"); envKey != "" {
-		cfg.Providers.OpenAI.APIKey = envKey
 	}
 
 	// Override storage settings

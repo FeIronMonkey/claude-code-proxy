@@ -168,6 +168,7 @@ type GradeRequest struct {
 type HealthResponse struct {
 	Status    string    `json:"status"`
 	Timestamp time.Time `json:"timestamp"`
+	Upstream  string    `json:"upstream,omitempty"`
 }
 
 type ErrorResponse struct {
