@@ -169,18 +169,6 @@ See comparison in review conversation. Summary: this repo is a heavier Go + Remi
 
 ---
 
-## Remaining recommendations
-
-Not implemented on this branch (lower priority for strict localhost use):
-
-- Optional auth token on `/api/*` endpoints
-- Request body size limits (`http.MaxBytesReader`)
-- SQLite file permission hardening (`chmod 600`)
-- Content-Security-Policy headers on the web UI
-- Upstream URL allowlist validation
-
----
-
 ## Startup & Claude configuration status
 
 Verified 2026-07-06 with Go 1.26 (Homebrew) and Node 20 (nvm).
@@ -198,3 +186,25 @@ To bypass the proxy and talk to LiteLLM directly again:
 ```json
 "ANTHROPIC_BASE_URL": "https://litellm.example.com/"
 ```
+
+---
+
+## Bug fix: Claude Code `null is not an object (evaluating 'J6.content')`
+
+**Symptom:** LiteLLM and the dashboard showed a successful response, but Claude Code failed with `API Error: null is not an object (evaluating 'J6.content')`.
+
+**Root cause:** The streaming handler only forwarded `data:` SSE lines and dropped `event:` lines (e.g. `event: message_start`). LiteLLM's Anthropic-compatible API uses both; Claude Code's client requires them to build the message object.
+
+**Fix:** Stream responses are now forwarded byte-for-byte via `io.Copy` with a tee for dashboard logging. Parsing for the UI happens after forwarding, not instead of it.
+
+---
+
+## Remaining recommendations
+
+Not implemented on this branch (lower priority for strict localhost use):
+
+- Optional auth token on `/api/*` endpoints
+- Request body size limits (`http.MaxBytesReader`)
+- SQLite file permission hardening (`chmod 600`)
+- Content-Security-Policy headers on the web UI
+- Upstream URL allowlist validation

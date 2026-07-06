@@ -49,7 +49,11 @@ func (p *AnthropicProvider) ForwardRequest(ctx context.Context, originalReq *htt
 	// Update the destination URL
 	proxyReq.URL.Scheme = baseURL.Scheme
 	proxyReq.URL.Host = baseURL.Host
-	proxyReq.URL.Path = path.Join(baseURL.Path, originalReq.URL.Path)
+	joinedPath := path.Join(baseURL.Path, originalReq.URL.Path)
+	if !strings.HasPrefix(joinedPath, "/") {
+		joinedPath = "/" + joinedPath
+	}
+	proxyReq.URL.Path = joinedPath
 
 	// Preserve query parameters
 	proxyReq.URL.RawQuery = originalReq.URL.RawQuery

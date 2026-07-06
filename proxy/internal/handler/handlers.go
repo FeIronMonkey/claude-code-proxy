@@ -2,10 +2,10 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -108,11 +108,7 @@ func (h *Handler) Passthrough(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
+	copyResponseHeaders(w, resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("❌ Error copying passthrough response: %v", err)
@@ -225,15 +221,12 @@ func (h *Handler) NotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Response, requestLog *model.RequestLog, startTime time.Time) {
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	copyResponseHeaders(w, resp.Header)
+	w.WriteHeader(resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("❌ Anthropic API error: %d", resp.StatusCode)
 		errorBytes, _ := io.ReadAll(resp.Body)
-		log.Printf("Error details: %s", string(errorBytes))
+		log.Printf("❌ Anthropic API error: %d %s", resp.StatusCode, string(errorBytes))
 
 		responseLog := &model.ResponseLog{
 			StatusCode:   resp.StatusCode,
@@ -249,11 +242,29 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 			log.Printf("❌ Error updating request with error response: %v", err)
 		}
 
-		w.WriteHeader(resp.StatusCode)
 		w.Write(errorBytes)
 		return
 	}
 
+	var logged bytes.Buffer
+	if _, err := io.Copy(w, io.TeeReader(resp.Body, &logged)); err != nil {
+		log.Printf("❌ Streaming copy error: %v", err)
+	}
+
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	responseLog := buildStreamingResponseLog(logged.Bytes(), resp, startTime)
+	requestLog.Response = responseLog
+	if err := h.storageService.UpdateRequestWithResponse(requestLog); err != nil {
+		log.Printf("❌ Error updating request with streaming response: %v", err)
+	}
+
+	log.Println("✅ Streaming response completed")
+}
+
+func buildStreamingResponseLog(streamBytes []byte, resp *http.Response, startTime time.Time) *model.ResponseLog {
 	var fullResponseText strings.Builder
 	var toolCalls []model.ContentBlock
 	var streamingChunks []string
@@ -262,32 +273,28 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 	var modelName string
 	var stopReason string
 
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(bytes.NewReader(streamBytes))
 	for scanner.Scan() {
 		line := scanner.Text()
-		if line == "" || !strings.HasPrefix(line, "data:") {
+		if line == "" {
 			continue
 		}
 
 		streamingChunks = append(streamingChunks, line)
-		fmt.Fprintf(w, "%s\n\n", line)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		if !strings.HasPrefix(line, "data:") {
+			continue
 		}
 
 		jsonData := strings.TrimPrefix(line, "data: ")
 
-		// Parse as generic JSON first to capture usage data
 		var genericEvent map[string]interface{}
 		if err := json.Unmarshal([]byte(jsonData), &genericEvent); err != nil {
 			log.Printf("⚠️ Error unmarshalling streaming event: %v", err)
 			continue
 		}
 
-		// Capture metadata from message_start event
 		if eventType, ok := genericEvent["type"].(string); ok && eventType == "message_start" {
 			if message, ok := genericEvent["message"].(map[string]interface{}); ok {
-				// Capture message metadata
 				if id, ok := message["id"].(string); ok {
 					messageID = id
 				}
@@ -300,16 +307,11 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 			}
 		}
 
-		// Capture usage data from message_delta event
 		if eventType, ok := genericEvent["type"].(string); ok && eventType == "message_delta" {
-			// Usage is at top level for message_delta events
 			if usage, ok := genericEvent["usage"].(map[string]interface{}); ok {
-				// Create finalUsage if it doesn't exist yet
 				if finalUsage == nil {
 					finalUsage = &model.AnthropicUsage{}
 				}
-
-				// Capture all usage fields
 				if inputTokens, ok := usage["input_tokens"].(float64); ok {
 					finalUsage.InputTokens = int(inputTokens)
 				}
@@ -322,14 +324,16 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 				if cacheRead, ok := usage["cache_read_input_tokens"].(float64); ok {
 					finalUsage.CacheReadInputTokens = int(cacheRead)
 				}
-
+			}
+			if delta, ok := genericEvent["delta"].(map[string]interface{}); ok {
+				if reason, ok := delta["stop_reason"].(string); ok {
+					stopReason = reason
+				}
 			}
 		}
 
-		// Parse as structured event for content processing
 		var event model.StreamingEvent
 		if err := json.Unmarshal([]byte(jsonData), &event); err != nil {
-			// Skip if structured parsing fails, but we already got the usage data above
 			continue
 		}
 
@@ -348,8 +352,6 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 			if event.ContentBlock != nil && event.ContentBlock.Type == "tool_use" {
 				toolCalls = append(toolCalls, *event.ContentBlock)
 			}
-		case "message_stop":
-			// End of stream - scanner will exit on its own
 		}
 	}
 
@@ -362,7 +364,6 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 		CompletedAt:     time.Now().Format(time.RFC3339),
 	}
 
-	// Create a structured response body that matches Anthropic's format
 	var contentBlocks []model.AnthropicContentBlock
 	if fullResponseText.Len() > 0 {
 		contentBlocks = append(contentBlocks, model.AnthropicContentBlock{
@@ -371,7 +372,6 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 		})
 	}
 
-	// Create an AnthropicResponse-like structure for consistency
 	responseBody := map[string]interface{}{
 		"content":     contentBlocks,
 		"id":          messageID,
@@ -380,30 +380,29 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 		"stop_reason": stopReason,
 		"type":        "message",
 	}
-
-	// Add usage data if we captured it
 	if finalUsage != nil {
 		responseBody["usage"] = finalUsage
 	}
 
-	// Marshal to JSON for storage
 	responseBodyBytes, err := json.Marshal(responseBody)
 	if err != nil {
 		log.Printf("❌ Error marshaling streaming response body: %v", err)
 		responseBodyBytes = []byte("{}")
 	}
-
 	responseLog.Body = json.RawMessage(responseBodyBytes)
 
-	requestLog.Response = responseLog
-	if err := h.storageService.UpdateRequestWithResponse(requestLog); err != nil {
-		log.Printf("❌ Error updating request with streaming response: %v", err)
+	if err := scanner.Err(); err != nil {
+		log.Printf("❌ Streaming parse error: %v", err)
 	}
 
-	if err := scanner.Err(); err != nil {
-		log.Printf("❌ Streaming error: %v", err)
-	} else {
-		log.Println("✅ Streaming response completed")
+	return responseLog
+}
+
+func copyResponseHeaders(w http.ResponseWriter, header http.Header) {
+	for key, values := range header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
 	}
 }
 
@@ -447,13 +446,14 @@ func (h *Handler) handleNonStreamingResponse(w http.ResponseWriter, resp *http.R
 
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("❌ Anthropic API error: %d %s", resp.StatusCode, string(responseBytes))
-		w.Header().Set("Content-Type", "application/json")
+		copyResponseHeaders(w, resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		w.Write(responseBytes)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
+	copyResponseHeaders(w, resp.Header)
+	w.WriteHeader(resp.StatusCode)
 	w.Write(responseBytes)
 }
 
