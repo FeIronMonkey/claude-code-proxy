@@ -20,6 +20,10 @@ logs/
 bin/
 dist/
 *.exe
+proxy/*-proxy
+proxy/mock_upstream
+proxy/test_filter
+proxy/test_request
 
 # IDE and system files
 .DS_Store
