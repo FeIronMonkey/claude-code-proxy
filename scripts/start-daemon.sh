@@ -58,6 +58,30 @@ record_port_pid() {
     return 1
 }
 
+check_binary_staleness() {
+    local binary_path="$1"
+    local source_dir="$2"
+
+    if [ ! -f "$binary_path" ]; then
+        return 0
+    fi
+
+    local binary_mtime
+    binary_mtime=$(stat -f %m "$binary_path" 2>/dev/null || echo 0)
+
+    local newest_source
+    newest_source=$(find "$source_dir" -name "*.go" -type f -exec stat -f %m {} \; 2>/dev/null | sort -rn | head -1)
+
+    if [ -z "$newest_source" ]; then
+        return 0
+    fi
+
+    if [ "$newest_source" -gt "$binary_mtime" ]; then
+        return 1
+    fi
+    return 0
+}
+
 echo -e "${BLUE}Starting Claude Code Proxy (daemon)...${NC}"
 echo ""
 
@@ -92,6 +116,35 @@ fi
 if [ ! -d "$PROJECT_DIR/web/node_modules" ]; then
     echo -e "${YELLOW}Installing web dependencies...${NC}"
     (cd "$PROJECT_DIR/web" && npm install)
+fi
+
+# --- Check binary staleness ---
+if ! check_binary_staleness "$PROJECT_DIR/bin/proxy" "$PROJECT_DIR/proxy"; then
+    echo -e "${YELLOW}⚠ Proxy binary is stale (source files are newer)${NC}"
+
+    binary_date=$(stat -f %Sm -t '%Y-%m-%d %H:%M:%S' "$PROJECT_DIR/bin/proxy" 2>/dev/null || echo "unknown")
+
+    newest_source_info=$(find "$PROJECT_DIR/proxy" -name "*.go" -type f -exec stat -f '%Sm|%N' -t '%Y-%m-%d %H:%M:%S' {} \; 2>/dev/null | sort -r | head -1)
+    newest_source_date=$(echo "$newest_source_info" | cut -d'|' -f1)
+    newest_source_path=$(echo "$newest_source_info" | cut -d'|' -f2)
+
+    echo "  Binary:       $binary_date"
+    echo "  Newest file:  $newest_source_date ($newest_source_path)"
+    echo ""
+
+    read -p "Recompile binary? (y/n) " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}Recompiling...${NC}"
+        if (cd "$PROJECT_DIR/proxy" && go build -o ../bin/proxy ./cmd/proxy); then
+            echo -e "   ${GREEN}Rebuilt successfully${NC}"
+        else
+            echo -e "   ${RED}Build failed${NC}"
+            exit 1
+        fi
+    else
+        echo -e "${YELLOW}Proceeding with stale binary (may not reflect latest changes)${NC}"
+    fi
 fi
 
 # --- 1. Go proxy ---
