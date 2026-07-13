@@ -89,9 +89,21 @@ mkdir -p "$RUN_DIR" "$LOG_DIR"
 
 # --- Prerequisites ---
 if [ ! -x "$PROJECT_DIR/bin/proxy" ]; then
-    echo -e "${RED}Proxy binary not found at bin/proxy${NC}"
-    echo "Build it first: cd proxy && go build -o ../bin/proxy cmd/proxy/main.go"
-    exit 1
+    echo -e "${YELLOW}Proxy binary not found at bin/proxy${NC}"
+    read -p "Build binary now? (y/n) " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}Building...${NC}"
+        if (cd "$PROJECT_DIR/proxy" && go build -o ../bin/proxy ./cmd/proxy); then
+            echo -e "   ${GREEN}Built successfully${NC}"
+        else
+            echo -e "   ${RED}Build failed${NC}"
+            exit 1
+        fi
+    else
+        echo -e "${RED}Proxy binary is required to start the daemon${NC}"
+        exit 1
+    fi
 fi
 
 if [ ! -f "$PROJECT_DIR/.env" ] && [ ! -f "$PROJECT_DIR/config.yaml" ]; then
