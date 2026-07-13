@@ -17,6 +17,8 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/seifghazi/claude-code-monitor/internal/config"
+	"github.com/seifghazi/claude-code-monitor/internal/filter"
 	"github.com/seifghazi/claude-code-monitor/internal/model"
 	"github.com/seifghazi/claude-code-monitor/internal/provider"
 	"github.com/seifghazi/claude-code-monitor/internal/service"
@@ -28,9 +30,10 @@ type Handler struct {
 	conversationService service.ConversationService
 	upstreamURL         string
 	logger              *log.Logger
+	filtersConfig       *config.FiltersConfig
 }
 
-func New(upstream provider.Provider, storageService service.StorageService, logger *log.Logger, upstreamURL string) *Handler {
+func New(upstream provider.Provider, storageService service.StorageService, logger *log.Logger, upstreamURL string, filtersConfig *config.FiltersConfig) *Handler {
 	conversationService := service.NewConversationService()
 
 	return &Handler{
@@ -39,6 +42,7 @@ func New(upstream provider.Provider, storageService service.StorageService, logg
 		conversationService: conversationService,
 		upstreamURL:         upstreamURL,
 		logger:              logger,
+		filtersConfig:       filtersConfig,
 	}
 }
 
@@ -60,6 +64,24 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		log.Printf("❌ Error parsing JSON: %v", err)
 		writeErrorResponse(w, "Invalid JSON", http.StatusBadRequest)
 		return
+	}
+
+	// Apply filters if configured
+	if h.filtersConfig != nil {
+		filtered := filter.Apply(&req, h.filtersConfig)
+		if filtered != &req {
+			// Log filtering actions
+			h.logFilterActions(&req, filtered)
+
+			req = *filtered
+			filteredBytes, _ := json.Marshal(req)
+			r.Body = io.NopCloser(bytes.NewReader(filteredBytes))
+			r.ContentLength = int64(len(filteredBytes))
+			r.Header.Set("Content-Length", strconv.Itoa(len(filteredBytes)))
+
+			// Update bodyBytes for logging purposes
+			bodyBytes = filteredBytes
+		}
 	}
 
 	requestID := generateRequestID()
@@ -553,6 +575,82 @@ func extractTextFromMessage(message json.RawMessage) string {
 	}
 
 	return ""
+}
+
+// logFilterActions logs the filtering actions taken on a request
+func (h *Handler) logFilterActions(original, filtered *model.AnthropicRequest) {
+	// Track what was removed or modified
+	var removedTools []string
+	var trimmedTools []string
+	var removedSystemSections []string
+
+	// Check for removed tools
+	origToolNames := make(map[string]bool)
+	for _, tool := range original.Tools {
+		origToolNames[tool.Name] = true
+	}
+
+	for _, tool := range original.Tools {
+		found := false
+		for _, filteredTool := range filtered.Tools {
+			if filteredTool.Name == tool.Name {
+				found = true
+				// Check if description was trimmed
+				if len(filteredTool.Description) < len(tool.Description) {
+					trimmedTools = append(trimmedTools, tool.Name)
+				}
+				break
+			}
+		}
+		if !found {
+			removedTools = append(removedTools, tool.Name)
+		}
+	}
+
+	// Check for removed system sections
+	origSystemTexts := make(map[string]bool)
+	for _, sys := range original.System {
+		origSystemTexts[sys.Text] = true
+	}
+
+	for _, sys := range original.System {
+		found := false
+		for _, filteredSys := range filtered.System {
+			if filteredSys.Text == sys.Text {
+				found = true
+				break
+			}
+		}
+		if !found {
+			// Try to extract a section header for logging
+			lines := strings.Split(sys.Text, "\n")
+			if len(lines) > 0 {
+				header := lines[0]
+				if strings.HasPrefix(header, "# ") {
+					removedSystemSections = append(removedSystemSections, header)
+				} else {
+					removedSystemSections = append(removedSystemSections, "section")
+				}
+			} else {
+				removedSystemSections = append(removedSystemSections, "section")
+			}
+		}
+	}
+
+	// Log filter actions if any modifications were made
+	if len(removedTools) > 0 || len(trimmedTools) > 0 || len(removedSystemSections) > 0 {
+		logMsg := "🔧 Filters applied:"
+		if len(removedTools) > 0 {
+			logMsg += " removed tools=[" + strings.Join(removedTools, ", ") + "]"
+		}
+		if len(trimmedTools) > 0 {
+			logMsg += " trimmed=[" + strings.Join(trimmedTools, ", ") + "]"
+		}
+		if len(removedSystemSections) > 0 {
+			logMsg += " removed system sections=[" + strings.Join(removedSystemSections, ", ") + "]"
+		}
+		h.logger.Println(logMsg)
+	}
 }
 
 // Conversation handlers

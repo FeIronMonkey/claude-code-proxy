@@ -84,7 +84,7 @@ type MessagesFilterConfig struct {
 }
 ```
 
-Add `Filters FiltersConfig` to the top-level `Config` struct.
+Add `Filters *FiltersConfig \`yaml:"filters"\`` to the top-level `Config` struct (pointer so nil = disabled; zero-value struct cannot be used as a nil guard).
 
 ---
 
@@ -96,7 +96,35 @@ Single exported function:
 func Apply(req *model.AnthropicRequest, cfg *config.FiltersConfig) *model.AnthropicRequest
 ```
 
-Returns a shallow copy of `req` with mutations applied. Never modifies the original.
+Returns a copy of `req` with mutations applied. Never modifies the original.
+
+**Copy semantics:** `Tool` and `AnthropicSystemMessage` are value types, but the slice backing arrays are shared by a naive struct copy. Before mutating, deep-copy the affected slices:
+
+```go
+out := *req                                      // copy scalar fields
+out.Tools = make([]model.Tool, len(req.Tools))
+copy(out.Tools, req.Tools)                       // own copy of slice elements
+out.System = make([]model.AnthropicSystemMessage, len(req.System))
+copy(out.System, req.System)
+```
+
+String fields on `Tool` and `AnthropicSystemMessage` are immutable in Go, so element-level copy is sufficient.
+
+`out.Messages` must also be deep-copied before any cache-control mutation, because `AnthropicMessage.Content` is `interface{}` and its underlying `[]interface{}` slice (and each `map[string]interface{}` element) is shared with the original struct. Add:
+
+```go
+out.Messages = make([]model.AnthropicMessage, len(req.Messages))
+copy(out.Messages, req.Messages)
+```
+
+For the cache-control injection, construct a new map instead of mutating the existing one to avoid corrupting the shared original:
+
+```go
+newMap := make(map[string]interface{}, len(m)+1)
+for k, v := range m { newMap[k] = v }
+newMap["cache_control"] = map[string]string{"type": "ephemeral"}
+blocks[lastIdx] = newMap
+```
 
 #### Tool filtering
 
@@ -138,44 +166,77 @@ both cache write cost and cache read cost on every turn of every session.
 If implemented: the Anthropic API enforces a hard limit of **4 `cache_control` breakpoints**
 per request. Inject only on the last `<system-reminder>` block in `msg[0]` content.
 
-Content in `AnthropicMessage.Content` is `interface{}` — will need runtime type
-assertion to `[]interface{}` then per-element map mutation. Use `json.RawMessage`
-round-trip if direct mutation is too fragile.
+Content in `AnthropicMessage.Content` is `interface{}`. After JSON unmarshaling it is `[]interface{}` where each element is `map[string]interface{}`. System-reminder blocks have `"type": "text"` and a `"text"` value starting with `<system-reminder`. Concrete pattern:
+
+```go
+for msgIdx, msg := range out.Messages {
+    if blocks, ok := msg.Content.([]interface{}); ok {
+        lastIdx := -1
+        for i, b := range blocks {
+            m, ok := b.(map[string]interface{})
+            if !ok { continue }
+            if typ, _ := m["type"].(string); typ != "text" { continue }
+            if txt, _ := m["text"].(string); strings.Contains(txt, "<system-reminder") {
+                lastIdx = i
+            }
+        }
+        if lastIdx >= 0 {
+            m := blocks[lastIdx].(map[string]interface{})
+            newBlocks := make([]interface{}, len(blocks))
+            copy(newBlocks, blocks)
+            newMap := make(map[string]interface{}, len(m)+1)
+            for k, v := range m { newMap[k] = v }
+            newMap["cache_control"] = map[string]string{"type": "ephemeral"}
+            newBlocks[lastIdx] = newMap
+            out.Messages[msgIdx].Content = newBlocks
+        }
+    }
+}
+```
+
+The Anthropic API limit of 4 cache breakpoints per request means only the last `<system-reminder>` block should receive `cache_control` (not all of them).
 
 ---
 
 ### 3. Wire filtering into the `Messages` handler (`internal/handler/handlers.go`)
 
-After parsing `req` and before `h.upstreamProvider.ForwardRequest(...)`:
+**Handler struct and constructor:** Add `filtersConfig *config.FiltersConfig` to the `Handler` struct and update `New(...)` to accept it:
 
 ```go
-if h.filtersConfig != nil {
-    req = filter.Apply(&req, h.filtersConfig)
+type Handler struct {
+    // ... existing fields ...
+    filtersConfig *config.FiltersConfig
+}
+
+func New(upstream provider.Provider, storageService service.StorageService, logger *log.Logger, upstreamURL string, filtersConfig *config.FiltersConfig) *Handler {
+    conversationService := service.NewConversationService()
+    return &Handler{
+        upstreamProvider:    upstream,
+        storageService:      storageService,
+        conversationService: conversationService,
+        upstreamURL:         upstreamURL,
+        logger:              logger,
+        filtersConfig:       filtersConfig,
+    }
 }
 ```
 
-Re-serialize `req` to JSON and replace the request body on the forwarded request.
-The `AnthropicProvider.ForwardRequest` currently passes `originalReq` directly (with
-its body already consumed and stored in context). The handler needs to reconstruct a
-new `*http.Request` with the filtered body, or the provider needs to accept a body
-override.
-
-**Recommended approach:** The middleware already restores `r.Body` after reading it into
-context (see `middleware/logging.go`). After filtering, re-marshal `req` to bytes, then
-replace `r.Body` before calling `ForwardRequest`:
+**Wiring in `Messages()`:** Insert the filter block after the `json.Unmarshal` call that populates `req` and before the `requestID := generateRequestID()` line that follows it — do not place it after `requestLog` construction. Apply filters and replace `r.Body` so `ForwardRequest` sends the filtered bytes. `ForwardRequest` calls `originalReq.Clone(ctx)` which reads from `r.Body`; replacing `r.Body` here is the correct intercept point.
 
 ```go
-filteredBytes, _ := json.Marshal(req)
-r.Body = io.NopCloser(bytes.NewReader(filteredBytes))
-r.ContentLength = int64(len(filteredBytes))
-r.Header.Set("Content-Length", strconv.Itoa(len(filteredBytes)))
+if h.filtersConfig != nil {
+    filtered := filter.Apply(&req, h.filtersConfig)
+    req = *filtered
+    filteredBytes, _ := json.Marshal(req)
+    r.Body = io.NopCloser(bytes.NewReader(filteredBytes))
+    r.ContentLength = int64(len(filteredBytes))
+    r.Header.Set("Content-Length", strconv.Itoa(len(filteredBytes)))
+}
 ```
 
-No new provider method is needed. The existing `ForwardRequest` clones `r` and will pick
-up the replaced body.
+Insert this block **before** `requestLog := &model.RequestLog{...Body: req...}` so that `requestLog.Body` records the *filtered* request (what was actually forwarded). The original unfiltered body remains accessible via context (`BodyBytesKey`) for any diagnostic use.
 
-Handler also needs access to `filtersConfig` — add `filtersConfig *config.FiltersConfig`
-to `Handler` struct, pass from `main.go` via `New(...)`.
+No changes needed to `AnthropicProvider.ForwardRequest`.
 
 ---
 
@@ -193,7 +254,9 @@ Log at `INFO` level using the handler's existing `h.logger`.
 
 ### 5. `main.go` wiring
 
-Pass `cfg.Filters` into `handler.New(...)`. No other changes needed.
+**Prerequisite:** `cfg.Filters` requires the `Filters *FiltersConfig` field to exist on the top-level `Config` struct (see section 1). Add that field to `config.go` before editing `main.go`; without it, `cfg.Filters` is a compile-time error.
+
+Pass `cfg.Filters` (a `*config.FiltersConfig`) into the updated `handler.New(...)`. No other changes needed.
 
 ---
 
@@ -215,7 +278,7 @@ Pass `cfg.Filters` into `handler.New(...)`. No other changes needed.
 |---|---|
 | `config.yaml` / `config.yaml.example` | Add `filters:` section with examples |
 | `proxy/internal/config/config.go` | Add `FiltersConfig`, `ToolsFilterConfig`, etc. |
-| `proxy/internal/filter/filter.go` | New package — `Apply()` function |
+| `proxy/internal/filter/filter.go` | New package — `Apply()` function; import path: `github.com/seifghazi/claude-code-monitor/internal/model` (singular, not `models`) |
 | `proxy/internal/filter/filter_test.go` | Unit tests |
 | `proxy/internal/handler/handlers.go` | Wire filter in `Messages()`, add field to `Handler` |
 | `proxy/internal/provider/anthropic.go` | No changes needed |

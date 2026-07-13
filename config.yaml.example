@@ -18,6 +18,22 @@ providers:
 storage:
   db_path: "requests.db"
 
+filters:
+  tools:
+    remove:
+      - "Workflow"
+      - "DesignSync"
+    trim_description:
+      - name: "Bash"
+        max_chars: 200
+      - name: "Monitor"
+        max_chars: 200
+  system:
+    remove_sections:
+      - "# auto memory"
+  messages:
+    add_cache_control: true
+
 # Environment variable overrides:
 #   LISTEN_HOST              - Bind host (default: 127.0.0.1)
 #   PORT                     - Server port

@@ -35,7 +35,7 @@ func main() {
 	}
 	logger.Println("🗿 SQLite database ready")
 
-	h := handler.New(upstream, storageService, logger, cfg.Providers.Anthropic.BaseURL)
+	h := handler.New(upstream, storageService, logger, cfg.Providers.Anthropic.BaseURL, cfg.Filters)
 
 	r := mux.NewRouter()
 

@@ -13,8 +13,33 @@ import (
 type Config struct {
 	Server    ServerConfig    `yaml:"server"`
 	Providers ProvidersConfig `yaml:"providers"`
-	Storage   StorageConfig `yaml:"storage"`
+	Storage   StorageConfig   `yaml:"storage"`
 	Anthropic AnthropicConfig
+	Filters   *FiltersConfig `yaml:"filters,omitempty"`
+}
+
+type FiltersConfig struct {
+	Tools    ToolsFilterConfig    `yaml:"tools"`
+	System   SystemFilterConfig   `yaml:"system"`
+	Messages MessagesFilterConfig `yaml:"messages"`
+}
+
+type ToolsFilterConfig struct {
+	Remove          []string         `yaml:"remove"`
+	TrimDescription []ToolTrimConfig `yaml:"trim_description"`
+}
+
+type ToolTrimConfig struct {
+	Name     string `yaml:"name"`
+	MaxChars int    `yaml:"max_chars"`
+}
+
+type SystemFilterConfig struct {
+	RemoveSections []string `yaml:"remove_sections"`
+}
+
+type MessagesFilterConfig struct {
+	AddCacheControl bool `yaml:"add_cache_control"`
 }
 
 type ServerConfig struct {
